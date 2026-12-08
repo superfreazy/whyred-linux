@@ -1,0 +1,31 @@
+# 编译中间产物 / 临时文件（不入库）
+*.log
+*.tmp
+*.o
+*.mod
+*.mod.c
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db
+
+# 最终镜像 / 模块 / 原料作为 GitHub Releases 资产分发，不进 Git 仓库。
+# 参照 virgo-linux / A688T-Linux：仓库保持纯文本，二进制从 Releases 下载后放到
+# releases/ 与 build-inputs/ 即可，文档与脚本里的路径直接可用。
+# 校验和见 releases/CHECKSUMS.md。
+*.img
+*.zst
+*.tar.gz
+*.ko
+
+# 原料目录：initramfs 与压缩包都不入库
+build-inputs/*
+!build-inputs/README.md
+
+# 废弃区：只留 README 说明，中间产物本体不入库
+legacy/*
+!legacy/README.md
+
+# 自己编出来的镜像
+/boot-new.img
+/Image

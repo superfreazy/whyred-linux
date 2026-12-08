@@ -1,0 +1,158 @@
+--- a/drivers/power/supply/qcom_smbx.c
++++ b/drivers/power/supply/qcom_smbx.c
+@@ -22,6 +22,8 @@
+ #include <linux/regmap.h>
+ #include <linux/types.h>
+ #include <linux/workqueue.h>
++#include <linux/jiffies.h>
++#include <linux/delay.h>
+ 
+ /* clang-format off */
+ #define BATTERY_CHARGER_STATUS_1			0x06
+@@ -400,6 +402,10 @@
+ 	struct iio_channel *usb_in_v_chan;
+ 
+ 	struct power_supply *chg_psy;
++
++	struct power_supply *battery_psy;
++	struct delayed_work cl_work;
++	bool cl_suspended;
+ };
+ 
+ static enum power_supply_property smb_properties[] = {
+@@ -547,6 +553,117 @@
+ 			    val_raw);
+ }
+ 
++/* --- charge limiter (S2): software 85/95 % hysteresis ------------------ */
++static int charge_end_soc = 95;
++static int charge_resume_soc = 85;
++static struct smb_chip *cl_chip;
++
++static int smb_set_suspend(struct smb_chip *chip, bool suspend)
++{
++	return regmap_update_bits(chip->regmap, chip->base + USBIN_CMD_IL,
++				  USBIN_SUSPEND_BIT, suspend ? USBIN_SUSPEND_BIT : 0);
++}
++
++/* Clearing the suspend bit alone does not bring the input back: APSD has to
++ * be re-run so the charger re-detects the source and re-establishes ICL.
++ * User space cannot reach this register, hence it lives here. */
++static int smb_charge_resume_recover(struct smb_chip *chip)
++{
++	int rc, stat, i;
++
++	smb_set_suspend(chip, false);
++	for (i = 0; i < 15; i++) {
++		regmap_update_bits(chip->regmap, chip->base + CMD_APSD,
++				   APSD_RERUN_BIT, APSD_RERUN_BIT);
++		msleep(200);
++		rc = regmap_read(chip->regmap, chip->base + POWER_PATH_STATUS, &stat);
++		if (rc >= 0 && (stat & P_PATH_VALID_INPUT_POWER_SOURCE_STS_BIT))
++			break;
++	}
++	smb_set_current_limit(chip, SDP_CURRENT_UA);
++	return 0;
++}
++
++static void smb_charge_limit_worker(struct work_struct *work)
++{
++	struct smb_chip *chip = container_of(work, struct smb_chip, cl_work.work);
++	union power_supply_propval cap = { .intval = -1 };
++	int rc, suspend;
++
++	if (charge_end_soc <= 0) {
++		if (chip->cl_suspended) {
++			smb_charge_resume_recover(chip);
++			chip->cl_suspended = false;
++			dev_info(chip->dev, "charge-limit: disabled by param, resume input\n");
++		}
++		return;
++	}
++
++	/* qcom-battery may not be registered yet when running from initramfs */
++	if (!chip->battery_psy)
++		chip->battery_psy = power_supply_get_by_name("qcom-battery");
++	if (!chip->battery_psy)
++		goto resched;
++
++	rc = power_supply_get_property(chip->battery_psy,
++				       POWER_SUPPLY_PROP_CAPACITY, &cap);
++	if (rc)
++		goto resched;
++
++	if (cap.intval >= charge_end_soc)
++		suspend = 1;
++	else if (charge_resume_soc > 0 && cap.intval <= charge_resume_soc)
++		suspend = 0;
++	else
++		suspend = chip->cl_suspended;
++
++	if (suspend && !chip->cl_suspended) {
++		smb_set_suspend(chip, true);
++		chip->cl_suspended = true;
++		dev_info(chip->dev, "charge-limit: suspend input at SOC=%d%%\n", cap.intval);
++	} else if (!suspend && chip->cl_suspended) {
++		smb_charge_resume_recover(chip);
++		chip->cl_suspended = false;
++		dev_info(chip->dev, "charge-limit: resume input\n");
++	}
++
++resched:
++	schedule_delayed_work(&chip->cl_work, msecs_to_jiffies(1000));
++}
++
++static int cl_param_set(const char *val, const struct kernel_param *kp)
++{
++	int rc = param_set_int(val, kp);
++
++	if (rc)
++		return rc;
++	if (!cl_chip)
++		return 0;
++
++	if (charge_end_soc <= 0) {
++		cancel_delayed_work_sync(&cl_chip->cl_work);
++		if (cl_chip->cl_suspended) {
++			smb_charge_resume_recover(cl_chip);
++			cl_chip->cl_suspended = false;
++			dev_info(cl_chip->dev, "charge-limit: disabled, resume input\n");
++		}
++	} else {
++		mod_delayed_work(system_wq, &cl_chip->cl_work, 0);
++	}
++	return 0;
++}
++
++static const struct kernel_param_ops cl_param_ops = {
++	.set = cl_param_set,
++	.get = param_get_int,
++};
++
++module_param_cb(charge_end_soc, &cl_param_ops, &charge_end_soc, 0644);
++MODULE_PARM_DESC(charge_end_soc,
++		 "Suspend USB input (hold) when SOC >= this %, 0=disabled");
++module_param_cb(charge_resume_soc, &cl_param_ops, &charge_resume_soc, 0644);
++MODULE_PARM_DESC(charge_resume_soc, "Resume charging when SOC <= this %");
++
+ static void smb_status_change_work(struct work_struct *work)
+ {
+ 	unsigned int charger_type, current_ua;
+@@ -1025,6 +1142,17 @@
+ 
+ 	platform_set_drvdata(pdev, chip);
+ 
++	/* charge limiter: disabled unless charge_end_soc > 0 */
++	chip->cl_suspended = false;
++	smb_set_suspend(chip, false);
++	chip->battery_psy = power_supply_get_by_name("qcom-battery");
++	if (!chip->battery_psy)
++		dev_warn(chip->dev, "charge-limit: qcom-battery psy not found\n");
++	INIT_DELAYED_WORK(&chip->cl_work, smb_charge_limit_worker);
++	cl_chip = chip;
++	if (charge_end_soc > 0)
++		schedule_delayed_work(&chip->cl_work, msecs_to_jiffies(2000));
++
+ 	/*
+ 	 * This overrides all of the other current limits and is expected
+ 	 * to be used for setting limits based on temperature. We set some

@@ -1,0 +1,8 @@
+# 统一用 LF：脚本、补丁、配置都要能在 Linux 上直接用
+* text=auto eol=lf
+
+# 二进制产物不要做任何换行/文本处理
+*.img   binary
+*.zst   binary
+*.gz    binary
+*.ko    binary
